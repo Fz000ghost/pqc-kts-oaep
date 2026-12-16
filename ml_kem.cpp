@@ -105,3 +105,33 @@ uint8_t ct_eq_mask(ByteView a, ByteView b) {
 }
 
 bool ct_equal(ByteView a, ByteView b) { return ct_eq_mask(a, b) == 0xFF; } // Checks tags and hashes
+
+// H(s) = SHA3-256(s) (32 bytes)
+Bytes H(ByteView s) {
+    auto h = Botan::HashFunction::create_or_throw("SHA-3(256)");
+    h->update(s);
+    return h->final();
+}
+
+// J(s) = SHAKE256(s, 8 * 32) (32 bytes)
+Bytes J(ByteView s) {
+    auto xof = BOTAN::XOF::create_or_throw("SHAKE-256");
+    xof->update(s);
+    return xof->output(32);
+}
+
+// G(c) = SHA3-512(c), split into two 32-byte halves (a, b)
+std::pair<Bytes, Bytes> G(ByteView c) {
+    auto h = Botan::HashFunction::create_or_throw("SHA-3(512)");
+    h->update(c);
+    const Bytes ab = h->final();
+    return {Bytes(ab.begin(), ab.begin() + 32), Bytes(ab.begin() + 32, ab.end())};
+}
+
+// PRF_eta(s, b) = SHAKE256(s || b, 8 * 64 * eta)
+Bytes PRF(size_t eta, ByteView s, uint8_t b) {
+    auto xof = Botan::XOF::create_or_throw("SHAKE-256");
+    xof->update(s);
+    xof->update(ByteView(&b, 1));
+    return xof->output(64 * eta);
+}
