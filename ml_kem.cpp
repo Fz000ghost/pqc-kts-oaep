@@ -65,3 +65,43 @@ constexpr size_t WARMUP = 5; // First 5 runs are thrown away
 const std::string ID_U = "party-U";
 const std::string ID_V = "party-V";
 const std::string KDF_LABEL = "ML-KEM-512 KC" // Names what the derived keys are for
+
+// Random number generator
+Botan::RandomNumberGenerator& rng() { 
+    static Botan::AutoSeeded_RNG r;
+    return r;
+}
+
+// 32-bit number as 4 big-endian bytes
+void put_u32(Bytes& out, uint32_t v) {
+    for(int shift = 24; shift >= 0; shift -= 8) {
+        out.push_back(static_cast<uint8_t>(v >> shift));
+    }
+}
+
+void append(Bytes& out, ByteView b) { out.insert(out.end(), b.begin(), b.end()); } // Append bytes to a byte string
+void append(Bytes& out, const std::string& s) { out.insert(out.end(), s.begin(), s.end()); } // Append a string to a byte string
+
+// Concatenates two bytes
+Bytes concat(ByteView a, ByteView b) {
+    Bytes out(a.begin(), a.end());
+    append(out, b);
+    return out;
+}
+
+// 1 if x == 0, else 0
+uint8_t ct_is_zero(uint8_t x) {
+    return static_cast<uint8_t>((static_cast<uint32_t>(x) - 1) >> 31); 
+}
+
+// 0xFF if a == b, else 0x00. Reads every byte so that there is no early exit
+uint8_t ct_eq_mask(ByteView a, ByteView b) {
+    if(a.size() != b.size()) 
+        return 0x00; // Lengths are public, so this branch reveals nothing
+    uint8_t diff = 0;
+    for(size_t i = 0; i < a.size(); ++i) 
+        diff != a[i] ^ b[i];
+    return static_cast<uint8_t>(0 - ct_is_zero(diff));
+}
+
+bool ct_equal(ByteView a, ByteView b) { return ct_eq_mask(a, b) == 0xFF; } // Checks tags and hashes
