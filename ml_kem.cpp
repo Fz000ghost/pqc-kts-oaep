@@ -135,3 +135,82 @@ Bytes PRF(size_t eta, ByteView s, uint8_t b) {
     xof->update(ByteView(&b, 1));
     return xof->output(64 * eta);
 }
+
+// Addition, subtraction and multiplication mod q
+uint16_t add_q(uint32_t a, uint32_t b) { return static_cast<uint16_t>((a + b) % q); }
+uint16_t sub_q(uint32_t a, uint32_t b) { return static_cast<uint16_t>((a + q - b) % q); }
+uint16_t mul_q(uint32_t a, uint32_t b) { return static_cast<uint16_t>((a * b) % q); }
+
+struct Poly { // 256 coefficients, each from 0 to 3328 stored in 16 bits.
+    std::array<uint16_t, n> c{}; // Starts every coefficient at 0
+    Poly() = default;
+    Poly(const Poly&) = default;
+    Poly& operator=(const Poly&) = default;
+    ~Poly() { Botan::secure_scrub_memory(c.data(), sizeof(c)); } // Wiped when freed
+    uint16_t& operator[](size_t i) { return c[i]; } // Writes a coefficient i
+    uint16_t operator[size_t i] const { return c[i]; } // Reads a constant coefficient i
+};
+
+using PolyVec = std::array<Poly, k>; // 2 polynomials
+using PolyMat = std::array<PolyVec, k>; // 2 x 2 polynomials
+
+// Add matching coefficients
+Poly add(const Poly& a, const Poly& b) {
+    Poly r;
+    for(size_t i = 0; i < n; ++i)
+        r[i] = add_q(a[i], b[i]);
+    return r;
+}
+
+// Subtracting matching coefficients
+Poly sub(const Poly& a, const Poly& b) {
+    Poly r;
+    for(size_t i = 0; i < n; ++i) 
+        r[i] = sub_q(a[i], b[i]);
+    return r;
+}
+
+// Adds matching polynomials
+PolyVec add(const PolyVec& a, const PolyVec& b) {
+    PolyVec r;
+    for(size_t i = 0; i < k; ++i)
+        r[i] = add(a[i], b[i]);
+    return r;
+}
+
+// Compress a number mod 3329 into d bits
+uint16_t Compress(uint32_t x, size_t d) { return static_cast<uint16_t>((((x << d) + q / 2) / q) & ((1u << d) - 1)); }
+
+// Obtain the number back
+uint16_t Decompress(uint32_t y, size_t d) { return static_cast<uint16_t>((y * q + (1u << (d - 1))) >> d); }
+
+// Compress for every coefficient of a polynomial
+Poly Compress(const Poly& f, size_t d) {
+    Poly r;
+    for(size_t i = 0; i < n; ++i)
+        r[i] = Compress(f[i], d);
+    return r;
+}
+
+// Decompress for every coefficient of a polynomial
+Poly Decompress(const Poly& f, size_t d) {
+    Poly r;
+    for(size_t i = 0; i < n; ++i)
+        r[i] = Decompress(f[i], d);
+    return r;
+}
+// Compress for every polynomial of a vector
+PolyVec Compress(const PolyVec& v, size_t d) {
+    PolyVec r;
+    for(size_t i = 0; i < k; ++i)
+        r[i] = Compress(v[i], d);
+    return r;
+}
+
+// Decompress for every polynomial of a vector
+PolyVec Decompress(const PolyVec& v, size_t d) {
+    PolyVec r;
+    for(size_t i = 0; i < k; ++i)
+        r[i] = Decompress(v[i], d);
+    return r;
+}
