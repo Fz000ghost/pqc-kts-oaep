@@ -214,3 +214,54 @@ PolyVec Decompress(const PolyVec& v, size_t d) {
         r[i] = Decompress(v[i], d);
     return r;
 }
+
+// Packs 256 numbers of d bits each into 32 * d bytes
+Bytes ByteEncode(const Poly& F, size_t d) {
+    Bytes B;
+    B.reserve(32 * d);
+    uint64_t acc = 0;
+    size_t bits = 0;
+    for(size_t i = 0; i < n; ++i) {
+        acc |= static_cast<uint64_t>(F[i]) << bits;
+        bits += d;
+        while(bits >= 8) {
+            B.push_back(static_cast<uint8_t>(acc));
+            acc >>= 8;
+            bits -= 8;
+        }
+    }
+    return B;
+}
+
+Poly ByteDecode(ByteView B, size_t d) {
+    const uint64_t mask = (uint64_t(1) << d) - 1;
+    Poly F;
+    uint64_t acc = 0;
+    size_t bits = 0;
+    size_t pos = 0;
+    for(size_t i = 0; i < n; ++i) {
+        while(bits < d) {
+            acc |= static_cast<uint64_t>(B[pos++]) << bits;
+            bits += 8;
+        }
+        const uint32_t v = static_cast<uint32_t>(acc & mask);
+        F[i] = static_cast<uint16_t>(d == 12 ? v % q : v);
+        acc >>= d;
+        bits -= d;
+    }
+    return F;
+}
+
+Bytes ByteEncode(const PolyVec& v, size_t d) {
+    Bytes B;
+    for(const Poly& f : v)
+        append(B, ByteEncode(f, d));
+    return B;
+}
+
+PolyVec ByteDecodeVec(ByteView B, size_t d) {
+    PolyVec v;
+    for(size_t i = 0; i < k; ++i)
+        v[i] = ByteDecode(B.subspan(32 * d * i, 32 * d), d);
+    return v;
+}
