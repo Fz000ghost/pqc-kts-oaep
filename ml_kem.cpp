@@ -233,6 +233,7 @@ Bytes ByteEncode(const Poly& F, size_t d) {
     return B;
 }
 
+// Reverse operation using BytesToBits
 Poly ByteDecode(ByteView B, size_t d) {
     const uint64_t mask = (uint64_t(1) << d) - 1;
     Poly F;
@@ -252,6 +253,7 @@ Poly ByteDecode(ByteView B, size_t d) {
     return F;
 }
 
+// A vector is encoded polynomial by polynomial, one block of 32 * d bytes after another
 Bytes ByteEncode(const PolyVec& v, size_t d) {
     Bytes B;
     for(const Poly& f : v)
@@ -259,9 +261,55 @@ Bytes ByteEncode(const PolyVec& v, size_t d) {
     return B;
 }
 
+// A vector is decoded block by block
 PolyVec ByteDecodeVec(ByteView B, size_t d) {
     PolyVec v;
     for(size_t i = 0; i < k; ++i)
-        v[i] = ByteDecode(B.subspan(32 * d * i, 32 * d), d);
+        v[i] = ByteDecode(B.subspan(32 * d * i, 32 * d), d); // subspan(start, end) is the slice B[start:start+length]
     return v;
+}
+
+// Turns a 34-byte seed into a polynomial whose coefficients look uniformly random mod q
+Poly SampleNTT(ByteView B) {
+    auto xof = Botan::XOF::create_or_throw("SHAKE-128"); // ctx = XOF.Init()
+    xof->update(B); // XOF.Absorb(ctx, B)
+    std::array<uint8_t, 168> C{}; // 56 squeezes of 3 bytes at once
+    size_t pos = C.size(); // Nothing yet
+    Poly a_hat;
+    size_t j = 0;
+    while(j < n) { // Counts coefficients accepted so far
+        if(pos == C.size()) {  // When the block is used up, squeeze the next one
+            xof->output(c);
+            pos = 0;
+        }
+        const uint32_t d1 = C[pos] + 256 * (C[pos + 1] % 16); // 0 <= d1 < 2^12
+        const uint32_t d2 = C[pos + 1] / 16 + 16 * C[pos + 2]; // 0 <= d2 < 2^12
+        pos += 3;
+        if(d1 < q) { // Keep a number only if it is below q
+            a_hat[j] = static_cast<uint16_t>(d1);
+            ++j;
+        }
+        if(d2 < q && j < n) { // stops d2 from writing past the end
+            a_hat[j] = static_cast<uint16_t>(d2);
+            ++j;
+        }
+    }
+    return a_hat;
+}
+
+uint32_t bit(ByteView B, size_t i) { return (B[i / 8] >> (i % 8)) & 1u; } // Bit i of a byte string
+
+// Random noise
+Poly SamplePolyCBD(ByteView B, size_t eta) {
+    Poly f;
+    for(size_t i = 0; i < n; ++i) { // For each coefficient, add up η random bits into x, η more into y, and output x - y
+        uint32_t x = 0;
+        uint32_t y = 0;
+        for(size_t j = 0; j < eta; ++j) {
+            x += bit(B, 2 * i * eta + j); // 0 <= x <= eta
+            y += bit(B, 2 * i * eta + eta + j); // 0 <= y <= eta
+        }
+        f[i] = static_cast<uint16_t>((x + q - y) % q); // x - y mod q
+    }
+    return f;
 }
