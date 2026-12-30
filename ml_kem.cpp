@@ -313,3 +313,84 @@ Poly SamplePolyCBD(ByteView B, size_t eta) {
     }
     return f;
 }
+
+// Reverses 7 bits
+uint32_t BitRev7(uint32_t r) {
+    uint32_t out = 0;
+    for(uint32_t b = 0; b < 7; ++b) 
+        out |= ((r >> b) & 1u) << (6 - b);
+    return out;
+}
+
+// base^e mod q by square and multiply
+uint32_t pow_q(uint32_t base, uint32_t e) {
+    uint32_t r = 1;
+    base %= q;
+    while(e > 0) {
+        if(e & 1u)
+            r = mul_q(r, base);
+        base = mul_q(base, base);
+        e >>= 1;
+    }
+    return r;
+}
+
+// The 128 values zeta^BitRev7(i) mod q, zeta = 17
+const std::array<uint16_t, 128>& zetas() {
+    static const std::array<uint16_t, 128> table = [] {
+        std::array<uint16_t, 128> t {};
+        for(uint32_t i = 0; i < 128; ++i)
+            t[i] = static_cast<uint16_t>(pow_q(17, BitRev7(i)));
+        return t;
+    }();
+    return table;
+}
+
+// The 128 values zeta^(2 * BitRev7(i) + 1) mod q
+const std::array<uint16_t, 128>& gammas() {
+    static const std::array<uint16_t, 128> table = [] {
+        std::array<uint16_t, 128> t{};
+        for(uint32_t i = 0; i < 128; ++i)
+            t[i] = static_cast<uint16_t>(pow_q(17, 2 * BitRev7(i) + 1));
+        return t;
+    } ();
+    return table;
+}
+
+// Number Theoretic Transform
+Poly NTT(Poly f) {
+    size_t i = 1;
+    for(size_t len = 128; len >= 2; len /= 2) // At each level the array splits into blocks of 2 * len, and each block gets its own zeta
+        for(size_t start = 0; start < n; start += 2 * len) {
+            const uint32_t zeta = zetas()[i]; // i runs from 1 to 127 across the whole transform
+            ++i;
+            for(size_t j = start; j < start + len; ++j) { // Splits one polinomial into two
+                const uint16_t t = mul_q(zeta, f[j + len]);
+                f[j + len] = sub_q(f[j], t);
+                f[j] = add_q(f[j], t);
+            }
+        }
+    return f; // 128 pairs (f[2i], f[2i + 1])
+}
+
+// Runs the levels of the NTT backwards
+Poly NTT_inv(Poly f) {
+    size_t i = 127;
+    for(size_t len = 2; len <= 128; len *= 2) { // len = 2 up to 128
+        for(size_t start = 0; start < n; start += 2 * len) {
+            const uint32_t zeta = zetas()[i]; // Twiddles in reverse order
+            --i;
+            for(size_t = start; j < start + len; ++j) {
+                const uint16_t t = f[j]; // (a, b) -> (a + b, zeta * (b - a))
+                f[j] = add_q(t, f[j + len]);
+                f[j + len] = mul_q(zeta, sub_q(f[j + len], t));
+            }
+        }
+    for(size_t j = 0; j < n; ++j)
+        f[j] = mul_q(f[j], 3303); // 3303 = 128^-1 mod q
+    return f;
+}
+
+std::array<uint16_t, 2> BaseCaseMultiply(uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1, uint32_t gamma) {
+
+}
