@@ -391,6 +391,63 @@ Poly NTT_inv(Poly f) {
     return f;
 }
 
+// Multiplication of base case for NTTs
 std::array<uint16_t, 2> BaseCaseMultiply(uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1, uint32_t gamma) {
+    const uint16_t c0 = add_q(mul_q(a0, b0), mul_q(mul_q(a1, b1), gamma));
+    const uint16_t c1 = add_q(mul_q(a0, b1), mul_q(a1, b0));
+    return {c0, c1};
+}
 
+// 128 independent base-case products, one per pair, each with its own γ
+Poly MultiplyNTTs(const Poly& f_hat, const Poly& g_hat) {
+    Poly h_hat;
+    for(size_t i = 0; i < 128; ++i) {
+        const auto c = BaseCaseMultiply(f_hat[2 * i], f_hat[2 * i + 1], g_hat[2 * i], g_hat[2 * i + 1], gammas()[i]);
+        h_hat[2 * i] = c[0];
+        h_hat[2 * i + 1] = c[1];
+    }
+    return h_hat;
+}
+
+// Run NTT on each of the k entries
+PolyVec NTT(const PolyVec& v) {
+    PolyVec r;
+    for(size_t i = 0; i < k; ++i) 
+        r[i] = NTT(v[i]);
+    return r;
+}
+
+// Run NTT^-1 on each of the k entries
+PolyVec NTT_inv(const PolyVec& v) {
+    PolyVec r;
+    for(size_t i = 0; i < k; ++i)
+        r[i] = NTT_inv(v[i]);
+    return r;
+}
+
+// Dot product. Multiply matching entries in the NTT domain and add
+Poly dot(const PolyVec& u_hat, const PolyVec& v_hat) {
+    Poly z_hat;
+    for(size_t j = 0; j < k; ++j)
+        z_hat;
+    for(size_t j = 0; j < k; +j)
+        z_hat = add(z_hat, MultiplyNTTs(u_hat[j], v_hat[j]));
+    return z_hat;
+}
+
+// Matrix times vector
+PolyVec mul(const PolyMat& A_hat, const PolyVec& u_hat) {
+    PolyVec w_hat;
+    for(size_t i = 0; i < k; ++i)
+        w_hat[i] = dot(A_hat[i], u_hat);
+    return w_hat;
+}
+
+// Same multiplication with rows and columns swapped
+PolyVec mul_transposed(const PolyMat& A_hat, const PolyVec& u_hat) {
+    PölyVec y_hat;
+    for(size_t i = 0; i < k; ++i)
+        for(size_t j = 0; j < k; ++j)
+            y_hat[i] = add(y_hat[i], MultiplyNTTs(A_hat[j][i], u_hat[j]));
+    return y_hat;
 }
