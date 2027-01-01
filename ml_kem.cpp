@@ -645,3 +645,100 @@ std::string check_key_pair(const KeyPair& kp) {
         return "pair-wise consistency failure";
     return "";
 }
+
+// Datalen || Data
+void append_lv(Bytes& out, const std::string& s) {
+    put_u32(out, static_cast<uint32_t>(s.size()));
+    append(out, s);
+}
+
+// // A = ID_U || ID_V
+Bytes additional_input() {
+    Bytes A;
+    append_lv(A, ID_U);
+    append_lv(A, ID_V);
+    return A;
+}
+
+// HMAC-SHA-256 from Botan
+Bytes hmac_sha256(ByteView key, ByteView data) {
+    auto mac = Botan::MessageAuthenticationCode::create_or_throw("HMAC(SHA-256)");
+    mac->set_key(key);
+    mac->update(data);
+    return mac->final();
+}
+
+// Key Derivation Function
+Bytes KDF(ByteView K) {
+    Bytes fixed; // Label || 0x00 || Context || [L]_32
+    append(fixed, KDF_LABEL);
+    fixed.push_back(0x00);
+    append(fixed, additional_input());
+    put_u32(fixed, 8 * KM_LEN); // L = 512 bits
+    Bytes out;
+    for(uint32_t i = 1; out.size() < KM_LEN; ++i) { // n = ceil(L / 256) = 2 rounds
+        Bytes block;
+        put_u32(block, i); // [i]_32 || fixed input data
+        append(block, fixed);
+        append(out, hmac_sha256(K, block)); // K(i) = HMAC(K, [i]32 ‖ fixed), for i = 1, 2
+    }
+    out.resize(KM_LEN);
+    return out; // MacKey || KeyData
+}
+
+Bytes mac_data_V(ByteView nonce, ByteView c) { // MAC_DATA = KC_Step_Label ‖ IDP ‖ IDR ‖ EphP ‖ EphR ‖ ExtraP ‖ ExtraR
+    Bytes data;
+    append(data, std::string("KC_1_D")); // First key-confirmation message
+    append_lv(data, ID_V); // The provider, V (IDP)
+    append_lv(data, ID_U); // The recipient, U (IDR)
+    append(data, nonce); // EphP
+    append(data, c); // EphR
+    return data; // ExtraP and ExtraR
+}
+
+// MacTag = T[HMAC(MacKey, MAC_Data)]
+Bytes mac_tag(ByteView mac_key, ByteView mac_data) {
+    Bytes tag = hmac_sha256(mac_key, mac_data);
+    tag.resize(MAC_TAG_LEN); // Keep the leftmost MacTagLen bytes
+    return tag;
+}
+
+struct SenderState {
+    Bytes c, mac_key, key_data; // What party U keeps after sending
+}
+
+SenderState party_U_wrap(ByteView ekV) {
+    const Encapsulation enc = ML_KEM_Encaps(ekV); // (K, c) = ML-KEM.Encaps(ek)
+    const Bytes km = KDF(enc.K); // MacKey || KeyData = KDF(K)
+    SenderState u;
+    u.c = enc.c;
+    u.mac_key.assign(km.begin(), km.begin() + MAC_KEY_LEN);
+    u.key_data.assign(km.begin() + MAC_KEY_LEN, km.end());
+    return u; // Send c (by the caller)
+}
+
+//What party V ends up with
+struct ReceiverResult {
+    Bytes key_data, nonce, tag;
+};
+
+//Decapsulate, derive the same MacKey || KeyData, pick a new 32-byte nonce and compute MacTagV
+ReceiverResult party_V_unwrap(const KeyPair& kpV, ByteView c) {
+    const Bytes K = ML_KEM_Decaps(kpV.dk, c); // K' = ML-KEM.Decaps(dk, c)
+    const Bytes km = KDF(K); // MacKey || KeyData = KDF(K')
+    const Bytes mac_key(km.begin(), km.begin() + MAC_KEY_LEN);
+    ReceiverResult v;
+    v.nonce.resize(NONCE_LEN);
+    rng().randomize(v.nonce); // a new nonce for every exchange
+    v.tag = mac_tag(mac_key, mac_data_V(v.nonce, c)); // MacTagV, sent back with the nonce
+    v.key_data.assign(km.begin() + MAC_KEY_LEN, km.end());
+    return v;
+}
+
+// Recompute the tag with V's nonce and compare
+bool party_U_confirm(const SenderState& u, ByteView nonce, ByteView tagV) {
+    if(nonce.size() != NONCE_LEN || tagV.size() != MAC_TAG_LEN)
+        return false;
+    const Bytes expected = mac_tag(u.mac_key, mac_data_V(nonce, u.c));
+    return ct_equal(expected, tagV);
+}
