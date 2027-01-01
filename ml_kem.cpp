@@ -531,3 +531,49 @@ Bytes K_PKE_Decrypt(ByteView dk_pke, ByteView c) {
     const Poly w = sub(v_prime, NTT_inv(dot(s_hat, NTT(u_prime)))); // w = v′ − sTu′
     return ByteEncode(Compress(w, 1), 1); //Rounds each coefficient to 0 or 1
 }
+
+struct KeyPair {
+    Bytes ek; // Encapsulation key, 800 bytes (public)
+    Bytes dk; // Decapsulation key, 1632 bytes (secret)
+    Bytes seed; // d || z, 64 bytes (secret)
+}
+
+// Turns two 32-byte random seeds into ML-KEM's key pair
+KeyPair ML_KEM_KeyGen_internal(ByteView d, ByteView z) {
+    const PkeKeyPair pke = K_PKE_KeyGen(d); //Set encapsulation key
+    KeyPair kp;
+    kp.ek = pke.ek_pke;
+    kp.dk = pke.dk_pke; // dk = dkPKE ‖ ek ‖ H(ek) ‖ z
+    append(kp.dk, kp.ek);
+    append(kp.dk, H(kp.ek));
+    append(kp.dk, z);
+    kp.seed = concat(d, z);
+    return kp;
+}
+
+struct Encapsulation {
+    Bytes K; // Shared secret key, 32 bytes (secret)
+    Bytes c; // Cyphertext, 768 bytes (public)
+}
+
+// Produces the shared secret K and the ciphertext c
+Encapsulation ML_KEM_Encaps_internal(ByteView ek, ByteView m) {
+    const auto [K, r] = G(concat(m, H(ek))); // (K, r) ← G(m ‖ H(ek))
+    return {K, K_PKE_Encrypt(ek, m, r)}; // Encrypt m with randomness r
+}
+
+// Turns V's decapsulation key and the 768-byte c into a 32-byte shared secret
+Bytes ML_KEM_Decaps_internal(ByteView dk, ByteView c) {
+    const ByteView dk_pke = dk.subspan(0, 384 * k); // Slice dk into its four parts
+    const ByteView ek_pke = dk.subspan(384 * k, 384 * k + 32);
+    const ByteView h = dk.subspan(768 * k + 32, 32);
+    const ByteView z = dk.subspan(768 * k + 64, 32);
+    const Bytes m_prime = K_PKE_Decrypt(dk_pke, c); // Decrypt to m'
+    auto [K_prime, r_prime] = G(concat(m_prime, h)); // Derive (K', r')
+    const Bytes K_bar = J(concat(z, c)); // Implicit rejectiuon key K̄ = J(z ‖ c)
+    const Bytes c_prime = K_PKE_Encrypt(ek_pke, m_prime, r_prime); // Re-encrypt m' with r'.
+    const uint8_t keep = ct_eq_mask(c, c_prime); // 0xFF if c == c', 0x00 if not
+    for(size_t i = 0; i < SS_LEN; ++i) 
+        K_prime[i] = static_cast<uint8_t>((K_prime[i] & keep) | (K_bar[i] & ~keep));
+    return K_prime; // One 32-byte key
+}
