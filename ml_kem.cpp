@@ -3,10 +3,10 @@
 // Built with Botan 3
 
 // Build: g++ -std=c++20 -O2 -Wall ml_kem.cpp -o mlkem $(pkg-config --cflags --libs botan-3)
-// Run:    ./mlkem test [wycheproof.json]     correctness checks
-//         ./mlkem bench <N> [keygen_runs]    local timings, writes ml_kem_bench.csv
-//         ./mlkem server <port>              party V: owns the key pair, decapsulates, writes ml_kem_server.csv
-//         ./mlkem client <host> <port> <N>   party U: wraps N secrets, writes ml_kem_client.csv
+// Run:    ./mlkem test [wycheproof_dir]     correctness checks
+//         ./mlkem bench <N> [keygen_runs]    local timings, writes mlkem_bench.csv
+//         ./mlkem server <port>              party V: owns the key pair, decapsulates, writes mlkem_server.csv
+//         ./mlkem client <host> <port> <N>   party U: encapsulates N secrets, writes mlkem_client.csv
 
 // Botan
 #include <botan/auto_rng.h>
@@ -15,10 +15,10 @@
 #include <botan/mac.h>
 #include <botan/mem_ops.h>
 #include <botan/xof.h>
-#include <botan/pubkey.h>  // Botan's OAEP - only used as a reference in test and bench
-#include <botan/ml_kem.h>     // Botan's RSA -  only used as a reference in test and bench
+#include <botan/pubkey.h>  // Botan's KEM interface - only used as a reference in test and bench
+#include <botan/ml_kem.h>     // Botan's ML-KEM -  only used as a reference in test and bench
 
-// Networking}
+// Networking
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -82,7 +82,7 @@ void put_u32(Bytes& out, uint32_t v) {
 void append(Bytes& out, ByteView b) { out.insert(out.end(), b.begin(), b.end()); } // Append bytes to a byte string
 void append(Bytes& out, const std::string& s) { out.insert(out.end(), s.begin(), s.end()); } // Append a string to a byte string
 
-// Concatenates two bytes
+// Concatenates two byte strings
 Bytes concat(ByteView a, ByteView b) {
     Bytes out(a.begin(), a.end());
     append(out, b);
@@ -148,7 +148,7 @@ struct Poly { // 256 coefficients, each from 0 to 3328 stored in 16 bits.
     Poly& operator=(const Poly&) = default;
     ~Poly() { Botan::secure_scrub_memory(c.data(), sizeof(c)); } // Wiped when freed
     uint16_t& operator[](size_t i) { return c[i]; } // Writes a coefficient i
-    uint16_t operator[size_t i] const { return c[i]; } // Reads a constant coefficient i
+    uint16_t operator[](size_t i) const { return c[i]; } // Reads a constant coefficient i
 };
 
 using PolyVec = std::array<Poly, k>; // 2 polynomials
@@ -265,7 +265,7 @@ Bytes ByteEncode(const PolyVec& v, size_t d) {
 PolyVec ByteDecodeVec(ByteView B, size_t d) {
     PolyVec v;
     for(size_t i = 0; i < k; ++i)
-        v[i] = ByteDecode(B.subspan(32 * d * i, 32 * d), d); // subspan(start, end) is the slice B[start:start+length]
+        v[i] = ByteDecode(B.subspan(32 * d * i, 32 * d), d); // subspan(start, length) is the slice B[start:start+length]
     return v;
 }
 
@@ -279,7 +279,7 @@ Poly SampleNTT(ByteView B) {
     size_t j = 0;
     while(j < n) { // Counts coefficients accepted so far
         if(pos == C.size()) {  // When the block is used up, squeeze the next one
-            xof->output(c);
+            xof->output(C);
             pos = 0;
         }
         const uint32_t d1 = C[pos] + 256 * (C[pos + 1] % 16); // 0 <= d1 < 2^12
@@ -364,7 +364,7 @@ Poly NTT(Poly f) {
         for(size_t start = 0; start < n; start += 2 * len) {
             const uint32_t zeta = zetas()[i]; // i runs from 1 to 127 across the whole transform
             ++i;
-            for(size_t j = start; j < start + len; ++j) { // Splits one polinomial into two
+            for(size_t j = start; j < start + len; ++j) { // Splits one polynomial into two
                 const uint16_t t = mul_q(zeta, f[j + len]);
                 f[j + len] = sub_q(f[j], t);
                 f[j] = add_q(f[j], t);
@@ -376,11 +376,11 @@ Poly NTT(Poly f) {
 // Runs the levels of the NTT backwards
 Poly NTT_inv(Poly f) {
     size_t i = 127;
-    for(size_t len = 2; len <= 128; len *= 2) { // len = 2 up to 128
+    for(size_t len = 2; len <= 128; len *= 2) // len = 2 up to 128
         for(size_t start = 0; start < n; start += 2 * len) {
             const uint32_t zeta = zetas()[i]; // Twiddles in reverse order
             --i;
-            for(size_t = start; j < start + len; ++j) {
+            for(size_t j = start; j < start + len; ++j) {
                 const uint16_t t = f[j]; // (a, b) -> (a + b, zeta * (b - a))
                 f[j] = add_q(t, f[j + len]);
                 f[j + len] = mul_q(zeta, sub_q(f[j + len], t));
@@ -429,8 +429,6 @@ PolyVec NTT_inv(const PolyVec& v) {
 Poly dot(const PolyVec& u_hat, const PolyVec& v_hat) {
     Poly z_hat;
     for(size_t j = 0; j < k; ++j)
-        z_hat;
-    for(size_t j = 0; j < k; +j)
         z_hat = add(z_hat, MultiplyNTTs(u_hat[j], v_hat[j]));
     return z_hat;
 }
@@ -445,7 +443,7 @@ PolyVec mul(const PolyMat& A_hat, const PolyVec& u_hat) {
 
 // Same multiplication with rows and columns swapped
 PolyVec mul_transposed(const PolyMat& A_hat, const PolyVec& u_hat) {
-    PölyVec y_hat;
+    PolyVec y_hat;
     for(size_t i = 0; i < k; ++i)
         for(size_t j = 0; j < k; ++j)
             y_hat[i] = add(y_hat[i], MultiplyNTTs(A_hat[j][i], u_hat[j]));
@@ -457,7 +455,7 @@ PolyMat generate_A(ByteView rho) {
     PolyMat A_hat;
     for(size_t i = 0; i < k; ++i)
         for(size_t j = 0; j < k; ++j) {
-            Bytes B(rho.begin(), rho.end);
+            Bytes B(rho.begin(), rho.end());
             B.push_back(static_cast<uint8_t>(j)); // j is byte 33
             B.push_back(static_cast<uint8_t>(i)); // i is byte 34
             A_hat[i][j] = SampleNTT(B);
@@ -480,7 +478,7 @@ PkeKeyPair K_PKE_KeyGen(ByteView d) {
     PolyVec s;
     PolyVec e;
     for(size_t i = 0; i < k; ++i) { // Secret s
-        s[i] = SamplePolyCBD(PRF(eta1m sigma, N), eta1);
+        s[i] = SamplePolyCBD(PRF(eta1, sigma, N), eta1);
         ++N;
     }
     for(size_t i = 0; i < k; ++i) { // Error e
