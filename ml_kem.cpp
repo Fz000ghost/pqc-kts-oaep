@@ -577,3 +577,71 @@ Bytes ML_KEM_Decaps_internal(ByteView dk, ByteView c) {
         K_prime[i] = static_cast<uint8_t>((K_prime[i] & keep) | (K_bar[i] & ~keep));
     return K_prime; // One 32-byte key
 }
+
+// Key Generation
+KeyPair ML_KEM_KeyGen() {
+    Bytes d(32);
+    Bytes z(32);
+    rng().randomize(d);
+    rng().randomize(z);
+    return ML_KEM_KeyGen_internal(d, z);
+}
+
+// Checks encapsulation key, ran once per connection by U and returns "" if the key passes
+std::string check_encaps_key(ByteView ek) {
+    if(ek.size() != EK_LEN) // Type check
+        return "encapsulation key has the wrong length";
+    const ByteView t = ek.first(384 * k);
+    const Bytes test = ByteEncode(ByteDecodeVec(t, 12), 12); // Modulus check
+    if(!std:equal(test.begin(), test.end(), t.begin(), t.end()))
+        return "encapsulation key has a coefficient of q or more";
+    return "";
+}
+
+// Checks decapsulation key, ran once per connection by V and returns "" if the key passes
+std::string check_decaps_key(ByteView dk) {
+    if(dk.size() != DK_LEN) // Type check
+        return "decapsulation key has the wrong length";
+    const Bytes test = H(dk.subspan(384 * k, 384 * k + 32)); // Hash check
+    if(!ct_equal(test, dk.subspan(768 * k + 32, 32)))
+        return "decapsulation key failed the hash check";
+    return "";
+}
+
+// Key Encapsulation
+Encapsulation ML_KEM_Encaps(ByteView ek) {
+    if(ek.size() != EK_LEN) // Length check
+        throw std::runtime_error("encapsulation key has the wrong length");
+    Bytes m(32); // 32 random bytes m
+    rng().randomize(m);
+    return ML_KEM_Encaps_internal(ek, m);
+}
+
+// Key Decapsulation
+Bytes ML_KEM_Decaps(ByteView dk, ByteView c) {
+    if(c.size() != CT_LEN) // Cyphertext length check
+        throw std::runtime_error("ciphertext has the wrong length");
+    if(dk.size() != DK_LEN) // Key length check
+        throw std::runtime_error("decapsulation key has the wrong length");
+    return ML_KEM_Decaps_internal(dk, c);
+}
+
+// Key pair check
+std::string check_key_pair(const KeyPair& kp) {
+    if(kp.seed.size() == 64) { // Seed consistency
+        const ByteView seed(kp.seed);
+        const KeyPair again = ML_KEM_KeyGen_internal(seed.first(32), seed.las(32));
+        if(again.ek != kp.ek || again.dk != kp.dk)
+            return "key pair does not match its seed";
+    }
+    if(const std::string p = check_encaps_key(kp.ek); !p.empty()) // Encapsulation key check
+        return p;
+    if(const std::string p = check_decaps_key(kp.dk); !p.empty()) // Decapsulation key check
+        return p;
+    Bytes m(32); // Pair-wise consistency check
+    rng().randomize(m);
+    const Encapsulation enc = ML_KEM_Encaps_internal(kp.ek, m);
+    if(ML_KEM_Decaps_internal(kp.dk, enc.c) != enc.K)
+        return "pair-wise consistency failure";
+    return "";
+}
