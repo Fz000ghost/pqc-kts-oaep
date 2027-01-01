@@ -54,7 +54,7 @@ constexpr size_t du = 10; // Bits kept per coefficient of u in the ciphertext
 constexpr size_t dv = 4; // Bits kept per coefficient of v in the ciphertext
 constexpr size_t EK_LEN = 384 * k + 32; // Encapsulation key (800 bytes)
 constexpr size_t DK_LEN = 768 * k + 96; // Decapsulation key (1632 bytes)
-constexpr size_t CT_LEN = 32 * (du * k * dv); // Ciphertext (768 bytes)
+constexpr size_t CT_LEN = 32 * (du * k + dv); // Ciphertext (768 bytes)
 constexpr size_t SS_LEN = 32; // Shared secret key K (32 bytes)
 constexpr size_t MAC_KEY_LEN = 32; // MacKey (256 bits)
 constexpr size_t KEY_DATA_LEN = 32; // The key the parties actually want
@@ -64,7 +64,7 @@ constexpr size_t NONCE_LEN = 32; // V's random nonce, at least twice the 128 bit
 constexpr size_t WARMUP = 5; // First 5 runs are thrown away
 const std::string ID_U = "party-U";
 const std::string ID_V = "party-V";
-const std::string KDF_LABEL = "ML-KEM-512 KC" // Names what the derived keys are for
+const std::string KDF_LABEL = "ML-KEM-512 KC"; // Names what the derived keys are for
 
 // Random number generator
 Botan::RandomNumberGenerator& rng() { 
@@ -100,7 +100,7 @@ uint8_t ct_eq_mask(ByteView a, ByteView b) {
         return 0x00; // Lengths are public, so this branch reveals nothing
     uint8_t diff = 0;
     for(size_t i = 0; i < a.size(); ++i) 
-        diff != a[i] ^ b[i];
+        diff |= a[i] ^ b[i];
     return static_cast<uint8_t>(0 - ct_is_zero(diff));
 }
 
@@ -115,7 +115,7 @@ Bytes H(ByteView s) {
 
 // J(s) = SHAKE256(s, 8 * 32) (32 bytes)
 Bytes J(ByteView s) {
-    auto xof = BOTAN::XOF::create_or_throw("SHAKE-256");
+    auto xof = Botan::XOF::create_or_throw("SHAKE-256");
     xof->update(s);
     return xof->output(32);
 }
@@ -450,4 +450,86 @@ PolyVec mul_transposed(const PolyMat& A_hat, const PolyVec& u_hat) {
         for(size_t j = 0; j < k; ++j)
             y_hat[i] = add(y_hat[i], MultiplyNTTs(A_hat[j][i], u_hat[j]));
     return y_hat;
+}
+
+// Builds the public matrix Â from the 32-byte seed ρ
+PolyMat generate_A(ByteView rho) {
+    PolyMat A_hat;
+    for(size_t i = 0; i < k; ++i)
+        for(size_t j = 0; j < k; ++j) {
+            Bytes B(rho.begin(), rho.end);
+            B.push_back(static_cast<uint8_t>(j)); // j is byte 33
+            B.push_back(static_cast<uint8_t>(i)); // i is byte 34
+            A_hat[i][j] = SampleNTT(B);
+        }
+    return A_hat;
+}
+
+struct PkeKeyPair {
+    Bytes ek_pke; // Encryption key: ByteEncode12(t_hat) || rho, 800 bytes
+    Bytes dk_pke; // Decryption key: ByteEncode12(s_hat), 768 bytes
+};
+
+// Key Generation
+PkeKeyPair K_PKE_KeyGen(ByteView d) {
+    Bytes d_k(d.begin(), d.end());
+    d_k.push_back(static_cast<uint8_t>(k)); // d || k
+    const auto [rho, sigma] = G(d_k); // (ρ, σ) ← G(d ‖ k)
+    uint8_t N = 0; // PRF counter
+    const PolyMat A_hat = generate_A(rho); // Â in NTT form
+    PolyVec s;
+    PolyVec e;
+    for(size_t i = 0; i < k; ++i) { // Secret s
+        s[i] = SamplePolyCBD(PRF(eta1m sigma, N), eta1);
+        ++N;
+    }
+    for(size_t i = 0; i < k; ++i) { // Error e
+        e[i] = SamplePolyCBD(PRF(eta1, sigma, N), eta1);
+        ++N;
+    }
+    const PolyVec s_hat = NTT(s);
+    const PolyVec e_hat = NTT(e);
+    const PolyVec t_hat = add(mul(A_hat, s_hat), e_hat); // Compute t̂ = Âŝ + ê
+    PkeKeyPair pke;
+    pke.ek_pke = ByteEncode(t_hat, 12);
+    append(pke.ek_pke, rho); // ekPKE = ByteEncode12(t̂) ‖ ρ
+    pke.dk_pke = ByteEncode(s_hat, 12); // dkPKE = ByteEncode12(ŝ)
+    return pke;
+}
+
+// Encrypts a 32-byte message m using randomness r
+Bytes K_PKE_Encrypt(ByteView ek_pke, ByteView m, ByteView r) {
+    uint8_t N = 0;
+    const PolyVec t_hat = ByteDecodeVec(ek_pke.first(384 * k), 12); // Decode t̂ from the first 768 bytes of the key
+    const ByteView rho = ek_pke.subspan(384 * k, 32); // Take ρ from the last 32
+    const PolyMat A_hat = generate_A(rho); // Regenerate the same Â the key owner used
+    PolyVec y;
+    PolyVec e1;
+    for(size_t i = 0; i < k; ++i) { //  y (η1 = 3, N = 0, 1)
+        y[i] = SamplePolyCBD(PRF(eta1, r, N), eta1);
+        ++N;
+    }
+    for(size_t i = 0; i < k; ++i) { // e1 (η2 = 2, N = 2, 3)
+        e1[i] = SamplePolyCBD(PRF(eta2, r, N), eta2);
+        ++N;
+    }
+    const Poly e2 = SamplePolyCBD(PRF(eta2, r, N), eta2); // e2 (N = 4)
+    const PolyVec y_hat = NTT(y);
+    const PolyVec u = add(NTT_inv(mul_transposed(A_hat, y_hat)), e1); // u = ATy + e1
+    const Poly mu = Decompress(ByteDecode(m, 1), 1); // Turns 32 bytes into 256 bits, and maps bit 0 -> 0 and bit 1 -> 1665 ≈ q/2
+    const Poly v = add(add(NTT_inv(dot(t_hat, y_hat)), e2), mu); // v = tTy + e2 + μ
+    Bytes c = ByteEncode(Compress(u, du), du); // Compress u to 10 bits per coefficient
+    append(c, ByteEncode(Compress(v, dv), dv)); // Compress v to 4 bits
+    return c;
+}
+
+// Decryption
+Bytes K_PKE_Decrypt(ByteView dk_pke, ByteView c) {
+    const ByteView c1 = c.first(32 * du * k); // Split c into c1 (640 bytes)
+    const ByteView c2 = c.subspan(32 * du * k, 32 * dv); // Split c into c2 (128 bytes)
+    const PolyVec u_prime = Decompress(ByteDecodeVec(c1, du), du); // Undo the compression (u)
+    const Poly v_prime = Decompress(ByteDecode(c2, dv), dv); // Undo the compression (v)
+    const PolyVec s_hat = ByteDecodeVec(dk_pke, 12); // Secret ŝ
+    const Poly w = sub(v_prime, NTT_inv(dot(s_hat, NTT(u_prime)))); // w = v′ − sTu′
+    return ByteEncode(Compress(w, 1), 1); //Rounds each coefficient to 0 or 1
 }
