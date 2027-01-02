@@ -743,6 +743,8 @@ bool party_U_confirm(const SenderState& u, ByteView nonce, ByteView tagV) {
     return ct_equal(expected, tagV);
 }
 
+// NETWORK
+
 constexpr uint32_t MAX_FRAME = 4096; // Nothing is bigger than 4096 bytes
 
 // Keep sending until everything has gone out
@@ -824,4 +826,286 @@ int listen_on(uint16_t port) {
         throw std::runtime_error("cannot listen on port " + std::to_string(port)); 
     }
     return fd; // Returns a listening socket
+}
+
+// BENCHMARKING
+
+using Clock = std::chrono::steady_clock;
+
+//Microseconds of wall-clock since t0
+double micros_since(Clock::time_point t0) {
+    return std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+}
+
+// How long the processor worked for this program (not including how long it waited)
+double cpu_micros() {
+    timespec ts{};
+    ::clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return static_cast<double>(ts.tv_sec) * 1e6 + static_cast<double>(ts.tv_nsec) / 1e3;
+}
+
+// The most RAM this process has held at once so far, in KiB
+long peak_memory_kib() { 
+    rusage ru{};
+    ::getrusage(RUSAGE_SELF, &ru);
+    return ru.ru_maxrss;
+}
+
+struct Sample { // One measurement of one operation (its wall-clock time and its CPU time)
+    double wall_us, cpu_us;
+};
+
+struct Stopwatch { // Reads both clocks
+    Clock::time_point wall0 = Clock::now();
+    double cpu0 = cpu_micros();
+    Sample stop() const {
+        const double cpu = cpu_micros() - cpu0; 
+        return {micros_since(wall0), cpu};
+    }
+};
+
+struct Series { // Every kept measurement of one operation
+    std::string name;
+    std::vector<double> wall{}, cpu{};
+    void add(const Sample& s) {
+        wall.push_back(s.wall_us);
+        cpu.push_back(s.cpu_us);
+    }
+};
+
+// Prints one row of the results table for one operation
+void report(const Series& s) {
+    if(s.wall.empty()) return; 
+    std::vector<double> w = s.wall;
+    std::sort(w.begin(), w.end()); // Sort a copy of the wall times (smallest first, median in the middle and 95th percentile 95% of the way along)
+    double wall_sum = 0, cpu_sum = 0;
+    for(size_t i = 0; i < w.size(); ++i) { // Add up all wall and CPU times.
+        wall_sum += s.wall[i];
+        cpu_sum += s.cpu[i];
+    }
+    const double median = w[w.size() / 2];
+    const double p95 = w[std::min(w.size() - 1, w.size() * 95 / 100)]; // 95% of runs were at least as fast
+    std::printf("%-24s %6zu %10.1f %10.1f %10.1f %10.1f %6.1f%%\n", s.name.c_str(), w.size(), w.front(), median, p95, wall_sum / static_cast<double>(w.size()), wall_sum > 0 ? 100 * cpu_sum / wall_sum : 0.0);
+}
+
+// Prints the table header, one row per operation, and writes every individual run to a CSV file
+void report_all(const std::vector<const Series*>& all, const char* csv_path) {
+    std::printf("%-24s %6s %10s %10s %10s %10s %7s\n", "operation (microseconds)", "n", "min", "median", "p95", "mean", "CPU");
+    for(const Series* s : all) 
+        report(*s);
+    std::ofstream csv(csv_path);
+    csv << "operation,run,wall_us,cpu_us\n";
+    for(const Series* s : all)
+        for(size_t i = 0; i < s->wall.size(); ++i)
+            csv << s->name << ',' << i << ',' << s->wall[i] << ',' << s->cpu[i] << '\n';
+}
+
+// Prints the peak memory at the start of the mode
+void report_memory(long start_kib) {
+    std::printf("peak memory (max resident set): %ld KiB at start, %ld KiB at end\n", start_kib, peak_memory_kib());
+}
+
+// Reads public values and constants to obtain sizes
+void report_sizes(const PublicKey& pub, const Bytes& C) {
+    const size_t e_len = pub.e.bytes();
+    std::printf("sizes in bytes\n");
+    std::printf("  encapsulation key ek               %5zu\n", kp.ek.size());
+    std::printf("  decapsulation key dk               %5zu\n", kp.dk.size());
+    std::printf("  key-pair seed (d, z)               %5zu\n", kp.seed.size());
+    std::printf("  ciphertext c                       %5zu\n", c.size());
+    std::printf("  nonce (V's ephemeral data)         %5zu\n", NONCE_LEN);
+    std::printf("  MacTag                             %5zu\n", MAC_TAG_LEN);
+    std::printf("  shared secret key K (KEM output)   %5zu\n", SS_LEN);
+    std::printf("  keying material (MacKey, KeyData)  %5zu\n", KM_LEN);
+    std::printf("  shared secret (KeyData)            %5zu\n", KEY_DATA_LEN);
+}
+
+// SERVER SIDE BENCHMARKING
+
+// Run ML-KEM on the server side, measuring each process
+int run_server(uint16_t port) {
+    const long mem0 = peak_memory_kib(); // Baseline peak memory
+    Stopwatch sw; // Generate V's key pair once and report how long it took
+    const KeyPair kpV = ML_KEM_KeyGen();
+    const Sample kg = sw.stop();
+    std::printf("key generation: %.1f ms (CPU %.1f ms)\n", kg.wall_us / 1000, kg.cpu_us / 1000);
+    const std::string problem = check_key_pair(kpV); // Validate our own key before offering it
+    if (!problem.empty()) throw std::runtime_error("own key pair invalid: " + problem);
+    const int ls = listen_on(port); // Start listening on the chosen port
+    std::printf("party V listening on port %u\n", port);
+    for(;;) { // Serve one party U at a time until stopped
+        const int fd = ::accept(ls, nullptr, nullptr); // Wait until party U connects. Returns a new socket for this conversation
+        if(fd < 0) continue;
+        no_delay(fd);
+        Series unwrap{"V unwrap+tag"};
+        try {
+            // Message 1 is the public key (n, e)
+            send_frame(fd, kpV.ek);
+            Bytes c;
+            for(size_t run = 0; recv_frame(fd, c); ++run) { // Repeatedly read a ciphertext until the client closes the connection
+                Stopwatch t; // Times only V's computation
+                ReceiverResult v = party_V_unwrap(kV, c);
+                const Sample s = t.stop();
+                send_frame(fd, concat(v.nonce, v.tag)); // MacTagV is sent back to Party U. Not part of the measurement
+                if(run >= WARMUP) unwrap.add(s); // Skip warm-up runs
+            }
+        } catch(const std::exception& ex) {
+            std::printf("connection ended: %s\n", ex.what()); // Report and end the connection if something goes wrong
+        }
+        ::close(fd);
+        if(!unwrap.wall.empty()) { // A failed connection must not overwrite the last server.csv
+            report_all({&unwrap}, "mlkem_server.csv");
+            report_memory(mem0);
+        }
+    }
+}
+
+// CLIENT SIDE BENCHMARKING
+
+// Run ML-KEM on the client side, measuring each process
+int run_client(const std::string& host, const std::string& port, size_t n_runs) {
+    const long mem0 = peak_memory_kib(); // Baseline peak memory
+    // Connect to V and read message 1
+    const int fd = connect_to(host, port);
+    Bytes ekV;
+    if(!recv_frame(fd, ekV)) throw std::runtime_error("server closed before sending its encapsulation key");
+    const size_t key_bytes = 4 + ekv.size(); // Size of the message 1 on the wire
+    const PublicKey pubV{BS2I(nb), BS2I(eb)}; // Turn the received bytes into numbers
+    // Partial public-key validation before using the key
+    Stopwatch sw;
+    const std::string problem = check_encaps_key(ekV);
+    const Sample pv = sw.stop();
+    std::printf("public-key validation (encapsulation key check): %.3f ms (CPU %.3f ms)\n", pv.wall_us / 1000, pv.cpu_us / 1000);
+    if(!problem.empty()) throw std::runtime_error("refusing encapsulation key: " + problem); // If the key fails, refuse to continue
+    Series wrap{"U wrap"}, rtt{"U round trip"}, confirm{"U confirm"}; // Three measured steps per exchange
+    size_t sent = 0, received = 0; // Byte counters for messages 2 and 3
+    for(size_t run = 0; run < WARMUP + n_runs; ++run) { // Runs the full exchange
+        Stopwatch t1; // wrap
+        SenderState u = party_U_wrap(ekV);
+        const Sample w = t1.stop();
+        Stopwatch t2; // Round trip from sending C until the tag has fully arrived
+        send_frame(fd, u.c);
+        Bytes reply;
+        if(!recv_frame(fd, reply)) throw std::runtime_error("party V closed the connection: transaction failed"); // If V hangs up instead of replying, V failed to decrypt
+        const Sample r = t2.stop();
+        Stopwatch t3; // Recompute and compare the tag
+        const bool ok = rv.size() == NONCE_LEN + MAC_TAG_LEN && party_U_confirm(u, rv.first(NONCE_LEN), rv.last(MAC_TAG_LEN));
+        const Sample c = t3.stop();
+        if(!ok) throw std::runtime_error("key confirmation failed: discard the key"); // A wrong tag means U must discard the key
+        // Count message 2 and message 3
+        sent += 4 + u.c.size();
+        received += 4 + reply.size();
+        if(run >= WARMUP) { // Keep the three samples, skipping warm-up runs
+            wrap.add(w);
+            rtt.add(r);
+            confirm.add(c);
+        }
+    }
+    ::close(fd); // Closes the connection
+    const size_t runs = WARMUP + n_runs;
+    std::printf("%zu exchanges completed, every key confirmed\n", n_runs);
+    report_all({&wrap, &rtt, &confirm}, "mlkem_client.csv"); // Print the table and write client.csv
+    std::printf("bytes on the wire (frame headers included, TCP/IP headers not): encapsulation key %zu once, per exchange %zu sent + %zu received = %zu\n", key_bytes, sent / runs, received / runs, (sent + received) / runs); // Print bytes per exchange
+    report_memory(mem0); // Print peak memory
+    return 0;
+}
+
+// LOCAL BENCHMARK
+
+// Local benchmark on one machine, with no network
+int run_bench(size_t n_runs, size_t keygen_runs) {
+    const long mem0 = peak_memory_kib(); // Baseline peak memory
+    // One Series per measured operation
+    Series keygen{"keygen"}, validate{"validate key pair"}, kgen{"K generation"}, encap{"U encapsulate"}, kdf{"KDF (MacKey, KeyData)"}, wrap{"U wrap (encapsulate)"}, decap{"V decapsulate"}, vtag{"V tag (HMAC)"}, unwrap{"V unwrap+tag"}, confirm{"U confirm"}, total{"exchange total"}, ref_enc{"Botan ML-KEM encaps"}, ref_dec{"Botan ML-KEM decaps"};
+    KeyPair kpV; // Key used for the rest of the benchmark
+    for(size_t i = 0; i < keygen_runs; ++i) { // Key generation gets its own repeat count, as it varies a lot from run to run
+        Stopwatch t;
+        kpV = ML_KEM_KeyGen();
+        const Sample kg = t.stop();
+        Stopwatch t2;
+        if(!check_key_pair(kpV).empty()) throw std::runtime_error("generated key failed validation");
+        const Sample kv = t2.stop();
+        if(i >= WARMUP) {
+            keygen.add(kg);
+            validate.add(kv);
+        }
+    }
+    const PublicKey pubV = kV.pub(); // Party U's copy of the public key
+    // Botan's own ML-KEM key built from the same 64-byte seed
+    const Botan::ML_KEM_PrivateKey ref_key(kpV.seed, Botan::ML_KEM_Mode::ML_KEM_512);
+    Botan::PK_KEM_Encryptor ref_enc_op(ref_key, "Raw");
+    Botan::PK_KEM_Decryptor ref_dec_op(ref_key, rng(), "Raw");
+    Bytes msg(K_LEN, 0x42);
+    for(size_t run = 0; run < WARMUP + n_runs; ++run) {
+        Stopwatch t0; // Shared secret generation
+        Bytes m(32);
+        rng().randomize(m);
+        const auto Kr = G(concat(m, H(kpV.ek)));
+        const Sample g = t0.stop();
+        Stopwatch t1; // Party U's whole wrap step
+        const Encapsulation enc = ML_KEM_Encaps(kpV.ek);
+        const Sample e = t1.stop();
+        Stopwatch t2; // RSA-OAEP decryption of the same ciphertext without the confirmation tag
+        const Bytes km_u = KDF(enc.k);
+        const Sample kd = t2.stop();
+        Stopwatch t3; // HMAC-SHA-256 over MacData
+        SenderState u = party_U_wrap(kpV.ek);
+        const Sample w = t3.stop();
+        Stopwatch t4; // Party V's complete step as the server runs it
+        const Bytes K = ML_KEM_Decaps(kpV.dk, u.c);
+        const Sample d = t4.stop();
+        Stopwatch t5; // Party U checks the tag
+        ReceiverResult v = party_V_unwrap(kpV, u.c);
+        const Sample vt = t5.stop();
+        const Bytes km_v = KDF(K);
+        const Bytes mac_key(km_v.begin(), km_v.begin() + MAC_KEY_LEN);
+        Stopwatch t6;
+        const Bytes tag = mac_tag(mac_key, mac_data_V(v.nonce, u.c));
+        const Sample h = t6.stop();
+        Stopwatch t7;
+        const bool ok = party_U_confirm(u, v.nonce, v.tag);
+        const Sample c = t7.stop();
+        if(!ok || v.key_data != u.key_data || tag != v.tag || !std::equal(km_v.begin() + MAC_KEY_LEN, km_v.end(), u.key_data.begin(), u.key_data.end())) throw std::runtime_error("exchange failed");
+        Stopwatch t8;
+        const auto ref_kem = ref_enc_op.encrypt(rng());
+        const Sample re = t8.stop();
+        Stopwatch t9;
+        const auto ref_K = ref_dec_op.decrypt(ref_kem.encapsulated_shared_key());
+        const Sample rd = t9.stop;
+        if(ref_K != ref_kem.shared_key()) throw std:: runtime_error("Botan's exchange failed");
+        if(run >= WARMUP) {
+            kgen.add(g);
+            encap.add(e);
+            kdf.add(kd);
+            wrap.add(w);
+            decap.add(d);
+            vtag.add(h);
+            unwrap.add(vt);
+            confirm.add(c);
+            total.add({w.wall_us + vt.wall_us + c.wall_us, w.cpu_us + vt.cpu_us + c.cpu_us});
+            ref_enc.add(re);
+            ref_dec.add(rd);
+        }
+    }
+    report_all({&keygen, &validate, &kgen, &encap, &kdf, &wrap, &decap, &vtag, &unwrap, &confirm, &total, &ref_enc, &ref_dec}, "mlkem_bench.csv"); // Print the table and write bench.csv
+    report_sizes(pkV, party_U_wrap(kpV.ek).c); // Print the key, ciphertext and message sizes
+    report_memory(mem0); // Print the peak memory usage
+    return 0;
+}
+
+// Mode selection. argv holds the command-line arguments.
+int main(int argc, char**argv) {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    try {
+        const std::string mode = argc > 1 ? argv[1] : "";
+        if(mode == "test") return run_tests(argc > 2 ? argv[2] : "");
+        if(mode == "bench" && argc > 2) return run_bench(std::stoul(argv[2]), argc > 3 ? std::max <size_t>(1, std::stoul(argv[3])) : 10);
+        if(mode == "server" && argc > 2) return run_server(static_cast<uint16_t>(std::stoul(argv[2])));
+        if(mode == "client" && argc > 4) return run_client(argv[2], argv[3], std::stoul(argv[4]));
+        std::fprintf(stderr, "usage: %s test [wycheproof_dir] | bench <N> [keygen_runs] | server <port> | client <host> <port> <N>\n", argv[0]);
+        return 2;
+    } catch(const std::exception& ex) {
+        std::fprintf(stderr, "error: %s\n", ex.what());
+        return 1;
+    }
 }
