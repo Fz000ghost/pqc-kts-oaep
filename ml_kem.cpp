@@ -1093,6 +1093,70 @@ int run_bench(size_t n_runs, size_t keygen_runs) {
     return 0;
 }
 
+// TESTING
+
+int failures = 0; // Counts failed checks
+
+// PASS or FAIL with a descriptions
+void check(bool ok, const std::string& what) {
+    std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
+    if(!ok) ++failures;
+}
+
+template <typename F>
+bool throws(F f) {
+    try {
+        f();
+    } catch(const std::exception&) {
+        return true;
+    }
+    return false;
+}
+
+Bytes hex(const std::string& s) { return Botan::hex_decode_locked(s); }
+
+Poly random_poly() {
+    Bytes r(2 * n);
+    rng().randomize(r);
+    Poly f;
+    for(size_t i = 0; i < n; ++i)
+        f[i] = static_cast<uint16_t>((r[2 * i] | (r[2 * i + 1] << 8)) % q);
+    return f;
+}
+
+Poly schoolbook_multiply(const Poly& a, const Poly& b) {
+    Poly c;
+    for(size_t i = 0; i < n; ++i)
+        for(size_t j = 0; j < n; ++j) {
+            const uint16_t t = mul_q(a[i], b[j]);
+            if(i + j < n) {
+                c[i + j] = add_q(c[i + j], t);
+            } else {
+                c[i + j - n] = sub_q(c[i + j - n], t);
+            }
+        }
+    return c;
+}
+
+bool accumulated_vector() {
+    auto source = Botan::XOF::create_or_throw("SHAKE-128");
+    auto sink = Botan::XOF::create_or_throw("SHAKE-128");
+    for(int round = 0; round < 10000; ++round) {
+        const Bytes d = source->output(32);
+        const Bytes z = source->output(32);
+        const KeyPair kp = ML_KEM_KeyGen_internal(d, z);
+        sink->update(kp.ek);
+        const Bytes m = source->output(32);
+        const Encapsulation enc = ML_KEM_encaps_internal(kp.ek, m);
+        sink->update(enc.c);
+        sink->update(enc.K);
+        if(ML_KEM_Decaps(kp.dk, enc.c) != enc.K) return false;
+        const Bytes random_c = source->output(CT_LEN);
+        sink->update(ML_KEM_Decaps(kp.dk, random_c));
+    }
+    return sink->output(32) == hex("e0112db334d4240ca6feed5b0beab1318925edd4ff7d840c2ebe6d61971fc14c")
+}
+
 // Mode selection. argv holds the command-line arguments.
 int main(int argc, char**argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
