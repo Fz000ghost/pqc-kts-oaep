@@ -1103,6 +1103,7 @@ void check(bool ok, const std::string& what) {
     if(!ok) ++failures;
 }
 
+// Check that bad inputs are refused
 template <typename F>
 bool throws(F f) {
     try {
@@ -1113,8 +1114,10 @@ bool throws(F f) {
     return false;
 }
 
+// Hex text to bytes
 Bytes hex(const std::string& s) { return Botan::hex_decode_locked(s); }
 
+// A polynomial with random coefficients for the arithmetic tests
 Poly random_poly() {
     Bytes r(2 * n);
     rng().randomize(r);
@@ -1124,6 +1127,7 @@ Poly random_poly() {
     return f;
 }
 
+// Polynomial multiplication the slow way, to compare with the NTT's answer
 Poly schoolbook_multiply(const Poly& a, const Poly& b) {
     Poly c;
     for(size_t i = 0; i < n; ++i)
@@ -1138,9 +1142,10 @@ Poly schoolbook_multiply(const Poly& a, const Poly& b) {
     return c;
 }
 
+// Known-answer test that needs no file
 bool accumulated_vector() {
-    auto source = Botan::XOF::create_or_throw("SHAKE-128");
-    auto sink = Botan::XOF::create_or_throw("SHAKE-128");
+    auto source = Botan::XOF::create_or_throw("SHAKE-128"); // Gives d, z, m and a random "ciphertext"
+    auto sink = Botan::XOF::create_or_throw("SHAKE-128"); // Takes ek, c, K and the rejection key
     for(int round = 0; round < 10000; ++round) {
         const Bytes d = source->output(32);
         const Bytes z = source->output(32);
